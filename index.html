@@ -213,11 +213,19 @@ button,.c{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
     </svg>
     <div>
       <h1>Wer löst schneller?</h1>
-      <p class="lead">Gleiches Rätsel, gleiche Zeit. Spiel 1 gegen 1 oder in zwei Teams, die sich ein Brett teilen – direkt von Browser zu Browser, ohne Konto.</p>
+      <p class="lead">Gleiches Rätsel, gleiche Zeit. Spiel 1 gegen 1, im Team oder gemeinsam – direkt von Browser zu Browser, ohne Konto. Oder löse in Ruhe alleine.</p>
       <div class="forms">
         <div>
           <label for="name">Dein Name</label>
           <input id="name" maxlength="16" autocomplete="nickname" enterkeyhint="done" placeholder="z. B. Julia">
+        </div>
+        <div class="card">
+          <h2>Alleine spielen</h2>
+          <p class="hint" id="resumeInfo"></p>
+          <div class="tools">
+            <button class="primary" id="resumeBtn">Weiterspielen</button>
+            <button id="soloBtn">Neues Spiel</button>
+          </div>
         </div>
         <div class="card">
           <h2>Raum erstellen</h2>
@@ -238,15 +246,15 @@ button,.c{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
   <!-- Lobby -->
   <section id="lobby" class="hidden">
     <div class="card">
-      <h2>Raumcode</h2>
+      <h2 id="roomTitle">Raumcode</h2>
       <div class="code" id="codeOut">-----</div>
       <div class="tools">
         <button id="copyCode">Code kopieren</button>
         <button id="leaveLobby">Verlassen</button>
       </div>
-      <p class="hint">Schick den Code an deine Mitspieler. Sie öffnen dieselbe Seite und tippen ihn unter „Raum beitreten“ ein.</p>
+      <p class="hint" id="codeHint">Schick den Code an deine Mitspieler. Sie öffnen dieselbe Seite und tippen ihn unter „Raum beitreten“ ein.</p>
       <div class="settings" id="hostSettings">
-        <div>
+        <div id="modeBox">
           <label>Modus</label>
           <div class="seg" id="modeSeg">
             <button data-v="duel">1 vs 1</button>
@@ -381,7 +389,7 @@ const RULES = {
   jigsaw: 'Jigsaw: Statt der 3×3-Blöcke gibt es neun unregelmäßige Gebiete mit dicker Umrandung. In jeder Zeile, jeder Spalte und jedem Gebiet kommt jede Zahl von 1 bis 9 genau einmal vor.'
 };
 const DIFF_NAMES = { easy: 'Leicht', medium: 'Mittel', hard: 'Schwer', expert: 'Experte' };
-const MODE_NAMES = { duel: '1 vs 1', team: 'Team', coop: 'Gemeinsam' };
+const MODE_NAMES = { duel: '1 vs 1', team: 'Team', coop: 'Gemeinsam', solo: 'Alleine' };
 const BOXES = [...Array(81).keys()].map(BOX);   // Gebiet je Feld beim normalen Sudoku
 const unitsOf = region => [ROW, COL, i => region[i]].flatMap(f => [...Array(9).keys()].map(u => [...Array(81).keys()].filter(i => f(i) === u)));
 const BITS = Array.from({ length: 512 }, (_, m) => { let c = 0; for (; m; m &= m - 1) c++; return c; });
@@ -559,7 +567,8 @@ let S = { mode: 'duel', variant: 'classic', diff: 'medium', players: [] }; // Lo
 let H = null;                          // nur Host: Lösung & Bretter
 let G = null;                          // lokale Spielansicht
 
-const keyOf = p => S.mode === 'duel' ? p.id : S.mode === 'coop' ? 'all' : p.team;
+const ownBoard = () => S.mode === 'duel' || S.mode === 'solo';   // jeder hat sein eigenes Brett
+const keyOf = p => ownBoard() ? p.id : S.mode === 'coop' ? 'all' : p.team;
 const colorOf = id => { const i = S.players.findIndex(p => p.id === id); return pal()[(i < 0 ? 7 : i) % pal().length]; };
 const nameOf = () => ($('name').value.trim() || 'Spieler').slice(0, 16);
 $('name').value = store.get('sdk-name') || '';
@@ -584,9 +593,10 @@ document.addEventListener('visibilitychange', keepAwake);
 function needPeer(){ if (typeof Peer === 'undefined') { status('menuStatus', 'PeerJS konnte nicht geladen werden – bist du online?', true); return false; } return true; }
 
 function reset(){
+  saveSolo(); myId = null;
   try { peer?.destroy(); } catch {}
   peer = null; isHost = false; hostConn = null; conns.clear(); H = null; G = null; clearInterval(tick);
-  $('over').classList.add('hidden'); show('menu');
+  $('over').classList.add('hidden'); renderResume(); show('menu');
 }
 
 function newCode(){ const A = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let c = ''; for (let i = 0; i < 5; i++) c += A[Math.random() * A.length | 0]; return c; }
@@ -598,7 +608,7 @@ function createRoom(){
   peer = new Peer(PREFIX + code);
   peer.on('open', id => {
     isHost = true; myId = id;
-    S = { mode: S.mode, variant: S.variant, diff: S.diff, players: [{ id, name: nameOf(), team: 'A' }] };
+    S = { mode: S.mode === 'solo' ? 'duel' : S.mode, variant: S.variant, diff: S.diff, players: [{ id, name: nameOf(), team: 'A' }] };
     status('menuStatus', '');
     pushLobby();
   });
@@ -635,6 +645,53 @@ function joinRoom(){
     reset(); status('menuStatus', msg, true);
   });
 }
+
+/* ---------- Alleine spielen: läuft über dieselbe Host-Logik, nur ohne Verbindung ---------- */
+const SAVE = 'sdk-solo';
+function loadSolo(){
+  try { const d = JSON.parse(store.get(SAVE)); return d?.v === 1 && VARIANT_NAMES[d.variant] && DIFF_NAMES[d.diff] && d.board.length === 81 && d.solution.length === 81 ? d : null; }
+  catch { return null; }
+}
+const elapsed = () => G.paused ?? Date.now() - G.start;
+function saveSolo(){
+  if (!G || !H || S.mode !== 'solo') return;
+  if (G.ended) { try { localStorage.removeItem(SAVE); } catch {} return; }
+  store.set(SAVE, JSON.stringify({
+    v: 1, variant: G.variant, diff: S.diff, puzzle: G.puzzle, solution: H.solution, cages: G.cages, arrows: G.arrows, region: G.region,
+    board: G.board, notes: G.notes.map(n => [...n]), mistakes: H.mistakes.solo, elapsed: elapsed(), sel: G.sel
+  }));
+}
+function describe(d){
+  const empty = d.puzzle.filter(v => !v).length, open = d.board.filter(v => !v).length;
+  return VARIANT_NAMES[d.variant] + ' · ' + DIFF_NAMES[d.diff] + ' · ' + Math.round((empty - open) / empty * 100) + ' % gelöst · ' + fmt(d.elapsed);
+}
+function renderResume(){
+  const d = loadSolo();
+  $('resumeInfo').textContent = d ? 'Gespeichert: ' + describe(d) : 'Ohne Raum und ohne Mitspieler. Dein Spielstand wird automatisch gespeichert.';
+  $('resumeBtn').classList.toggle('hidden', !d);
+  $('soloBtn').classList.toggle('primary', !d);
+}
+function enterSolo(variant, diff){
+  isHost = true; myId = 'solo'; code = ''; H = null;
+  S = { mode: 'solo', variant, diff, players: [{ id: 'solo', name: nameOf(), team: 'A' }] };
+}
+function newSolo(){ reset(); status('menuStatus', ''); enterSolo(S.variant, S.diff); pushLobby(); }
+function resumeSolo(){
+  const d = loadSolo(); if (!d) { renderResume(); return; }
+  reset(); status('menuStatus', ''); enterSolo(d.variant, d.diff);
+  const start = Date.now() - d.elapsed;
+  H = { puzzle: d.puzzle, solution: d.solution, keys: ['solo'], boards: { solo: d.board.slice() }, mistakes: { solo: d.mistakes }, out: {},
+        names: { solo: nameOf() }, winner: null, start, empty: d.puzzle.filter(v => !v).length };
+  clientHandle({ t: 'start', puzzle: d.puzzle, cages: d.cages, arrows: d.arrows, region: d.region, key: 'solo', mode: 'solo', variant: d.variant, diff: d.diff,
+                 teams: teamsInfo(), resume: { board: d.board, notes: d.notes.map(n => new Set(n)), sel: d.sel, start } });
+}
+// Alleine hält die Uhr an, solange die Seite im Hintergrund ist.
+document.addEventListener('visibilitychange', () => {
+  if (!G || S.mode !== 'solo' || G.ended) return;
+  if (document.hidden) { G.paused = elapsed(); saveSolo(); }
+  else if (G.paused != null) { G.start = H.start = Date.now() - G.paused; G.paused = null; }
+});
+addEventListener('pagehide', saveSolo);
 
 function toHost(m){ if (isHost) hostHandle(myId, m); else hostConn?.open && hostConn.send(m); }
 function sendTo(id, m){ if (id === myId) clientHandle(m); else { const c = conns.get(id); c?.open && c.send(m); } }
@@ -699,7 +756,7 @@ function hostHandle(from, m){
       const keys = [...new Set(S.players.map(keyOf))].sort();
       H = { puzzle, solution, keys, boards: {}, mistakes: {}, out: {}, names: {}, winner: null, start: Date.now(), empty: puzzle.filter(v => !v).length };
       for (const k of keys) { H.boards[k] = puzzle.slice(); H.mistakes[k] = 0; }
-      for (const pl of S.players) if (S.mode === 'duel') H.names[pl.id] = pl.name;
+      for (const pl of S.players) if (ownBoard()) H.names[pl.id] = pl.name;
       const teams = teamsInfo();
       for (const pl of S.players) sendTo(pl.id, { t: 'start', puzzle, cages, arrows, region, key: keyOf(pl), mode: S.mode, variant: S.variant, diff: S.diff, teams });
       return;
@@ -747,7 +804,8 @@ function clientHandle(m){
     case 'start':
       S.mode = m.mode;
       G = { variant: m.variant, cages: m.cages, arrows: m.arrows, region: m.region, puzzle: m.puzzle, board: m.puzzle.slice(), notes: Array.from({ length: 81 }, () => new Set()), key: m.key,
-            teams: m.teams, by: {}, sel: 40, notesMode: false, start: Date.now(), ended: false, flash: null, pop: null };
+            teams: m.teams, by: {}, sel: 40, notesMode: false, start: Date.now(), ended: false, flash: null, pop: null, paused: null, ...m.resume };
+      $('leaveGame').textContent = m.mode === 'solo' ? 'Speichern und zum Menü' : 'Spiel verlassen';
       $('board').classList.toggle('killer', m.variant === 'killer');
       $('ruleLine').textContent = RULES[m.variant];
       $('modeLine').textContent = MODE_NAMES[m.mode] + ' · ' + VARIANT_NAMES[m.variant] + ' · ' + DIFF_NAMES[m.diff];
@@ -772,6 +830,10 @@ function clientHandle(m){
 function setSeg(id, val){ for (const b of $(id).children) b.setAttribute('aria-pressed', b.dataset.v === val); }
 function renderLobby(){
   $('codeOut').textContent = code;
+  const solo = S.mode === 'solo';
+  for (const id of ['codeOut', 'copyCode', 'codeHint', 'modeBox', 'playersOut']) $(id).classList.toggle('hidden', solo);
+  $('roomTitle').textContent = solo ? 'Alleine spielen' : 'Raumcode';
+  $('leaveLobby').textContent = solo ? 'Zurück' : 'Verlassen';
   $('hostSettings').classList.toggle('hidden', !isHost);
   setSeg('modeSeg', S.mode); setSeg('varSeg', S.variant); setSeg('diffSeg', S.diff);
   $('startBtn').classList.toggle('hidden', !isHost);
@@ -793,8 +855,14 @@ function renderLobby(){
     $('playersOut').innerHTML = '<ul class="plist">' + S.players.map((p, i) =>
       `<li><span class="dot" style="background:${pal()[i % pal().length]}"></span>${esc(p.name)}${me(p.id)}</li>`).join('') + '</ul>';
   }
+  if (solo) {
+    const d = loadSolo();
+    $('lobbyTitle').textContent = 'Bereit?';
+    status('lobbyStatus', d ? 'Achtung: Ein neues Spiel ersetzt deinen Spielstand (' + describe(d) + ').' : 'Dein Spielstand wird automatisch gespeichert.');
+    return;
+  }
   const n = S.players.length;
-  let msg = n < 2 ? 'Warte auf Mitspieler … (du kannst auch alleine üben)' : n + ' Spieler im Raum.';
+  let msg = n < 2 ? 'Warte auf Mitspieler …' : n + ' Spieler im Raum.';
   if (S.mode === 'duel' && n > 2) msg += ' Mit mehr als zwei Spielern spielt jeder gegen jeden.';
   if (S.mode === 'coop') msg += ' Alle lösen zusammen ein Brett – jeder setzt Zahlen in seiner Farbe.';
   if (S.mode === 'team' && n >= 2 && S.players.every(p => p.team === S.players[0].team)) msg += ' Alle im selben Team – ihr löst gemeinsam.';
@@ -852,7 +920,7 @@ function renderBoard(){
   for (let i = 0; i < 81; i++) {
     const v = G.board[i], cls = ['c'];
     if (G.puzzle[i]) cls.push('g'); else if (v) cls.push('m');
-    const st = !G.puzzle[i] && v && G.by[i] && S.mode !== 'duel' ? ` style="color:${colorOf(G.by[i])}"` : '';
+    const st = !G.puzzle[i] && v && G.by[i] && !ownBoard() ? ` style="color:${colorOf(G.by[i])}"` : '';
     if (i === sel) cls.push('sel');
     else if (sv && v === sv) cls.push('same');
     else if (sees(sel, i)) cls.push('peer');
@@ -865,6 +933,7 @@ function renderBoard(){
     html += `<div class="${cls.join(' ')}"${st} data-i="${i}" role="gridcell" aria-label="Zeile ${ROW(i)+1}, Spalte ${COL(i)+1}${v ? ', ' + v : ''}${sums[i] ? ', Käfigsumme ' + sums[i] : ''}">${inner}</div>`;
   }
   $('board').innerHTML = html + G.overlay;
+  saveSolo();
   G.pop = null;
   const counts = new Array(10).fill(0); for (const v of G.board) counts[v]++;
   for (const b of $('pad').children) {  // Knöpfe bleiben stehen, damit kein Tippen verloren geht, wenn gerade ein Zug eintrifft
@@ -878,14 +947,14 @@ function renderBoard(){
 function renderProg(){
   if (!G) return;
   const sorted = [...G.teams].sort((a, b) => b.pct - a.pct);
-  $('prog').innerHTML = sorted.map(t => (t.color = S.mode === 'duel' ? colorOf(t.key) : t.color, t)).map(t => `<div class="pr ${t.key === G.key ? 'mine' : ''} ${t.out || t.left ? 'out' : ''}">
+  $('prog').innerHTML = sorted.map(t => (t.color = ownBoard() ? colorOf(t.key) : t.color, t)).map(t => `<div class="pr ${t.key === G.key ? 'mine' : ''} ${t.out || t.left ? 'out' : ''}">
     <div class="head"><span><span class="dot" style="background:${t.color}"></span> ${esc(t.label)}${t.key === G.key ? ' <span class="you">(du)</span>' : ''}</span><span>${t.pct}%</span></div>
     <div class="bar"><i style="width:${t.pct}%;background:${t.color}"></i></div>
-    <div class="sub">${S.mode !== 'duel' ? esc(t.members.join(', ') || 'niemand mehr da') + ' · ' : ''}Fehler ${t.mistakes}${t.left ? ' · verlassen' : ''}</div></div>`).join('');
+    <div class="sub">${!ownBoard() ? esc(t.members.join(', ') || 'niemand mehr da') + ' · ' : ''}Fehler ${t.mistakes}${t.left ? ' · verlassen' : ''}</div></div>`).join('');
 }
 
 const fmt = ms => { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
-function renderTimer(){ if (G) $('timer').textContent = fmt(Date.now() - G.start); }
+function renderTimer(){ if (G) $('timer').textContent = fmt(elapsed()); }
 function renderGame(){ renderBoard(); renderProg(); renderTimer(); }
 
 function input(n){
@@ -922,8 +991,9 @@ document.addEventListener('keydown', e => {
 function showEnd(m){
   const won = m.winner && m.winner === G.key;
   const coop = S.mode === 'coop';
-  $('overTitle').textContent = m.winner === null ? 'Spiel beendet' : coop ? 'Geschafft!' : won ? (S.mode === 'team' ? 'Ihr habt gewonnen!' : 'Du hast gewonnen!') : m.label + ' gewinnt';
+  $('overTitle').textContent = m.winner === null ? 'Spiel beendet' : coop || S.mode === 'solo' ? 'Geschafft!' : won ? (S.mode === 'team' ? 'Ihr habt gewonnen!' : 'Du hast gewonnen!') : m.label + ' gewinnt';
   $('overText').textContent = m.winner === null ? 'Alle Spieler haben das Spiel verlassen.' : (coop ? 'Gemeinsam gelöst in ' : 'Zeit: ') + fmt(m.time) + (won && !coop ? ' – stark!' : '');
+  $('rematchBtn').textContent = S.mode === 'solo' ? 'Neues Spiel' : 'Revanche';
   $('rematchBtn').classList.toggle('hidden', !isHost);
   $('over').classList.remove('hidden');
   renderBoard();
@@ -931,6 +1001,9 @@ function showEnd(m){
 
 /* ---------- Buttons ---------- */
 $('createBtn').onclick = createRoom;
+$('soloBtn').onclick = newSolo;
+$('resumeBtn').onclick = resumeSolo;
+renderResume();
 $('joinBtn').onclick = joinRoom;
 $('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') joinRoom(); });
 $('copyCode').onclick = async () => { try { await navigator.clipboard.writeText(code); toast('Code kopiert: ' + code); } catch { toast('Code: ' + code); } };
